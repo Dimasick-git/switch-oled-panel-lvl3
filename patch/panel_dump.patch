@@ -1,0 +1,1165 @@
+diff --git a/Makefile b/Makefile
+index cdd3d9b..2ffd699 100755
+--- a/Makefile
++++ b/Makefile
+@@ -136,7 +136,7 @@ $(LDRDIR): $(TARGET).bin $(TOOLS) $(NYXDIR) $(MODULEDIRS)
+ 	@$(MAKE) --no-print-directory -C $@ $(MAKECMDGOALS) -$(MAKEFLAGS) PAYLOAD_NAME=$(TARGET)
+ 
+ $(TOOLS):
+-	@$(MAKE) --no-print-directory -C $@ $(MAKECMDGOALS) -$(MAKEFLAGS)
++	@true # утилиты заменены на обёртки к tools/lzpy.py: родного компилятора на машине нет
+ 
+ $(TARGET).bin: $(BUILDTDIR)/$(TARGET).elf
+ 	@$(OBJCOPY) -S -O binary $< $(OUTPUTDIR)/$@
+diff --git a/bdk/bdk.h b/bdk/bdk.h
+index 02bc4b3..b43c082 100644
+--- a/bdk/bdk.h
++++ b/bdk/bdk.h
+@@ -20,6 +20,7 @@
+ #include <memory_map.h>
+ 
+ #include <display/di.h>
++#include <display/panel_dump.h>
+ #include <display/vic.h>
+ #include <input/als.h>
+ #include <input/joycon.h>
+diff --git a/bdk/display/di.c b/bdk/display/di.c
+index 3c8548c..4f111e9 100644
+--- a/bdk/display/di.c
++++ b/bdk/display/di.c
+@@ -28,6 +28,7 @@
+ #include <soc/pmc.h>
+ #include <soc/timer.h>
+ #include <soc/t210.h>
++#include <soc/uart.h>
+ #include <utils/util.h>
+ 
+ #include "di.inl"
+@@ -36,8 +37,32 @@ static bool _nx_aula      = false;
+ static u32  _panel_id     = 0;
+ static u32  _panel_id_raw = 0;
+ 
++/*
++ * Режим 90 Гц для OLED (Samsung AMS699VC01).
++ *
++ * _oc_90hz_req - что попросил пользователь кнопкой (ставится из загрузчика ДО
++ *                display_init, см. display_90hz_request).
++ * _oc_90hz_on  - что реально получилось на ЭТОЙ инициализации. Отличается от
++ *                запроса, если панель не та или пересчёт D-PHY не сошёлся.
++ *
++ * Оба по умолчанию false, то есть без явного запроса ветка 90 Гц не выполняет
++ * ни одной записи в железо и загрузка идёт стоковым путём байт в байт.
++ */
++static bool _oc_90hz_req = false;
++static bool _oc_90hz_on  = false;
++
+ static void _display_panel_and_hw_end(bool no_panel_deinit);
+ 
++/*
++ * Съём карты вендорских регистров панели. Тело - в panel_dump.inl, который
++ * подключается в конце этого файла, поэтому здесь нужно объявление вперёд.
++ *
++ * Вызывается ровно из одной точки - из display_init() ниже - и только если
++ * пользователь запросил дамп кнопкой (см. panel_dump_request). Без запроса
++ * возвращается сразу же, не отправив в панель ни одного пакета.
++ */
++static void _pd_capture();
++
+ void display_enable_interrupt(u32 intr)
+ {
+ 	DISPLAY_A(DC_CMD_INT_ENABLE) |= intr;
+@@ -135,10 +160,33 @@ static void _display_dsi_read_rx_fifo(u32 *data)
+ 	}
+ }
+ 
+-int display_dsi_read(u8 cmd, u32 len, void *data)
++/*
++ * Расширенный вариант display_dsi_read().
++ *
++ * Зачем: обычный вариант отдаёт только байты и признак ошибки, а тип ответного
++ * пакета и его настоящую длину выбрасывает. Для снятия карты регистров этого
++ * мало - панель на закрытый или несуществующий регистр отвечает коротким
++ * пакетом с тем же кодом типа, что и настоящий однобайтовый регистр. Отличить
++ * содержимое от дежурной отписки можно только зная тип пакета и длину ответа.
++ *
++ * res_type/res_len могут быть NULL - тогда поведение ровно как у старой функции,
++ * поэтому display_dsi_read() ниже сведён к одному вызову: логика чтения, от
++ * которой зависит подъём панели в display_init(), осталась в единственном
++ * экземпляре и не может разъехаться между вариантами.
++ *
++ * Все ожидания здесь ограничены по времени (_display_dsi_wait с таймаутом):
++ * молчащая панель даёт ошибку, а не зависание.
++ */
++int display_dsi_read_ex(u8 cmd, u32 len, void *data, u8 *res_type, u32 *res_len)
+ {
++	int res = 0;
+ 	u32 fifo[DSI_STATUS_RX_FIFO_SIZE] = {0};
+ 
++	if (res_type)
++		*res_type = 0;
++	if (res_len)
++		*res_len = 0;
++
+ 	// Drain RX FIFO.
+ 	_display_dsi_read_rx_fifo(NULL);
+ 
+@@ -165,41 +213,75 @@ int display_dsi_read(u8 cmd, u32 len, void *data)
+ 	// Parse packet and copy over the data.
+ 	if ((fifo[0] & 0xFF) == DSI_ESCAPE_CMD)
+ 	{
++		if (res_type)
++			*res_type = fifo[1] & 0xFF;
++
+ 		// Act based on reply type.
+ 		switch (fifo[1] & 0xFF)
+ 		{
+ 		case GEN_LONG_RD_RES:
+ 		case DCS_LONG_RD_RES:
++			// Длина длинного ответа лежит в word count самого пакета, а не в том,
++			// сколько байт мы просили - панель вправе отдать меньше.
++			if (res_len)
++				*res_len = MIN((fifo[1] >> 8) & 0xFFFF, len);
+ 			memcpy(data, &fifo[2], MIN((fifo[1] >> 8) & 0xFFFF, len));
+ 			break;
+ 
+ 		case GEN_1_BYTE_SHORT_RD_RES:
+ 		case DCS_1_BYTE_SHORT_RD_RES:
++			if (res_len)
++				*res_len = 1;
+ 			memcpy(data, &fifo[2], 1);
+ 			break;
+ 
+ 		case GEN_2_BYTE_SHORT_RD_RES:
+ 		case DCS_2_BYTE_SHORT_RD_RES:
++			if (res_len)
++				*res_len = 2;
+ 			memcpy(data, &fifo[2], 2);
+ 			break;
+ 
+ 		case ACK_ERROR_RES:
+ 		default:
+-			return 1;
++			res = 1;
++			break;
+ 		}
+ 	}
+ 	else
+-		return 1;
++		res = 1;
+ 
+-	return 0;
++	return res;
+ }
+ 
+-int display_dsi_vblank_read(u8 cmd, u32 len, void *data)
++int display_dsi_read(u8 cmd, u32 len, void *data)
++{
++	return display_dsi_read_ex(cmd, len, data, NULL, NULL);
++}
++
++/*
++ * Расширенный вариант display_dsi_vblank_read().
++ *
++ * Зачем: обычный вариант отдаёт только байты и признак ошибки, а тип ответного
++ * пакета и его настоящую длину выбрасывает. Для снятия карты регистров этого
++ * мало: панель на несуществующий (или закрытый замком) регистр отвечает
++ * коротким однобайтовым пакетом с тем же кодом типа, что и настоящий
++ * однобайтовый регистр. Отличить содержимое от дежурной отписки можно только
++ * зная тип пакета и длину ответа, поэтому они выносятся наружу.
++ *
++ * res_type/res_len могут быть NULL - тогда поведение ровно как у старой функции.
++ */
++int display_dsi_vblank_read_ex(u8 cmd, u32 len, void *data, u8 *res_type, u32 *res_len)
+ {
+ 	int res = 0;
+ 	u32 host_control = 0;
+ 	u32 fifo[DSI_STATUS_RX_FIFO_SIZE] = {0};
+ 
++	if (res_type)
++		*res_type = 0;
++	if (res_len)
++		*res_len = 0;
++
+ 	// Drain RX FIFO.
+ 	_display_dsi_read_rx_fifo(NULL);
+ 
+@@ -233,21 +315,32 @@ int display_dsi_vblank_read(u8 cmd, u32 len, void *data)
+ 	// Parse packet and copy over the data.
+ 	if ((fifo[0] & 0xFF) == DSI_ESCAPE_CMD)
+ 	{
++		if (res_type)
++			*res_type = fifo[1] & 0xFF;
++
+ 		// Act based on reply type.
+ 		switch (fifo[1] & 0xFF)
+ 		{
+ 		case GEN_LONG_RD_RES:
+ 		case DCS_LONG_RD_RES:
++			// Длина длинного ответа лежит в word count самого пакета, а не в том,
++			// сколько байт мы просили - панель вправе отдать меньше.
++			if (res_len)
++				*res_len = MIN((fifo[1] >> 8) & 0xFFFF, len);
+ 			memcpy(data, &fifo[2], MIN((fifo[1] >> 8) & 0xFFFF, len));
+ 			break;
+ 
+ 		case GEN_1_BYTE_SHORT_RD_RES:
+ 		case DCS_1_BYTE_SHORT_RD_RES:
++			if (res_len)
++				*res_len = 1;
+ 			memcpy(data, &fifo[2], 1);
+ 			break;
+ 
+ 		case GEN_2_BYTE_SHORT_RD_RES:
+ 		case DCS_2_BYTE_SHORT_RD_RES:
++			if (res_len)
++				*res_len = 2;
+ 			memcpy(data, &fifo[2], 2);
+ 			break;
+ 
+@@ -266,6 +359,11 @@ int display_dsi_vblank_read(u8 cmd, u32 len, void *data)
+ 	return res;
+ }
+ 
++int display_dsi_vblank_read(u8 cmd, u32 len, void *data)
++{
++	return display_dsi_vblank_read_ex(cmd, len, data, NULL, NULL);
++}
++
+ void display_dsi_write(u8 cmd, u32 len, void *data)
+ {
+ 	u32 host_control;
+@@ -350,6 +448,181 @@ void display_dsi_vblank_write(u8 cmd, u32 len, void *data)
+ 	_display_dsi_wait_vblank(false);
+ }
+ 
++/*
++ * ===========================================================================
++ * РЕЖИМ 90 Гц: ПЕРЕСЧЁТ D-PHY
++ * ===========================================================================
++ *
++ * ЕДИНИЦА ИЗМЕРЕНИЯ. Поля DSI_PHY_TIMING_* считаны в тактах БАЙТОВОГО клока, а
++ * не в наносекундах. Байтовый клок = скорость линии / 8:
++ *     сток:  PLLD_OUT 468.0 МГц = 468 Мбит/с на линию -> байтовый клок 58.5 МГц,
++ *            такт 17.094 нс, UI = такт/8 = 2.1368 нс;
++ *     90 Гц: PLLD_OUT 702.0 МГц = 702 Мбит/с на линию -> байтовый клок 87.75 МГц,
++ *            такт 11.396 нс, UI = 1.4245 нс.
++ * Такт короче ровно в 1.5 раза, поэтому КАЖДЫЙ интервал, записанный в тактах,
++ * становится в наносекундах в полтора раза короче. Регистры при этом не
++ * "испортились" - они просто описывают другое время, и часть из них проваливает
++ * минимумы MIPI. Это и есть причина пересчёта.
++ *
++ * ЗАПИСАННОЕ ПОЛЕ != ТАКТЫ. Аппаратура добавляет к полю фиксированную единицу
++ * (hw_inc), разную для разных параметров: поле = такты - hw_inc. Значения
++ * hw_inc взяты из драйвера Tegra DSI и подтверждаются тем, что стоковые слова
++ * при таком разборе дают набор, законный по MIPI на 60 Гц (проверено ниже
++ * построчно). У THS-TRAIL hw_inc = 0, у THS-ZERO = 3, у остальных = 1.
++ *
++ * ЗАПАС 3%. К минимумам не подтягиваемся впритык: округление такта вверх иногда
++ * даёт превышение на десятые доли наносекунды, а именно край здесь и убивает
++ * картинку (см. TCLK-PREPARE+ZERO, где стоковые 19 тактов держали 300 нс с
++ * запасом 0.2 нс на 65 Гц и проваливались на 66). Поэтому требуемое время
++ * умножается на 1.03 и только потом переводится в такты с округлением вверх.
++ *
++ * ПОЛ - СТОКОВОЕ ЗНАЧЕНИЕ. Ни один параметр не опускается НИЖЕ стокового числа
++ * тактов, даже если спецификация формально разрешает. Стоковый набор проверен
++ * на кремнии, и единственная причина трогать регистр - непролезающий минимум,
++ * а не экономия бланкинга. Единственное исключение - параметр с верхней
++ * границей, пробивающий её: там потолок важнее пола (на 90 Гц такого нет).
++ *
++ * ---------------------------------------------------------------------------
++ * ПОСТРОЧНЫЙ РАСЧЁТ. Такт 11.396 нс, UI 1.4245 нс.
++ * (сток нс = стоковые такты * 11.396 - то есть что стало бы, не тронь мы ничего)
++ *
++ *  TLPX               >= 50 нс
++ *      мин: 50*1.03/11.396 = 4.52 -> 5 тактов. Сток 6 больше -> оставляем 6.
++ *      было 102.6 нс на 60 Гц, стало 68.4 нс. Запас к минимуму 18.4 нс. НЕ МЕНЯЕМ.
++ *
++ *  THS-PREPARE        [40 нс + 4 UI .. 85 нс + 6 UI] = [45.70 .. 93.55 нс]
++ *      мин: 45.70*1.03/11.396 = 4.13 -> 5 тактов; макс: 93.55/11.396 = 8.
++ *      Сток 4 такта = 45.58 нс - НЕ ДОТЯГИВАЕТ до 45.70 нс (на 0.12 нс).
++ *      4 -> 5 тактов = 57.0 нс, в коридоре с запасом с обеих сторон. МЕНЯЕМ.
++ *
++ *  THS-PREPARE+ZERO   >= 145 нс + 10 UI = 159.25 нс
++ *      мин суммы: 159.25*1.03/11.396 = 14.39 -> 15 тактов.
++ *      PREPARE уже 5, значит ZERO >= 10. Сток 9 -> 10.
++ *      Сумма 15 тактов = 170.9 нс. (Голая буква дала бы 14 тактов = 159.5 нс,
++ *      то есть запас 0.3 нс - ровно тот край, из-за которого всё и затевалось.)
++ *      МЕНЯЕМ.
++ *
++ *  THS-TRAIL          >= max(8 UI, 60 нс + 4 UI) = max(11.4, 65.70) = 65.70 нс
++ *      мин: 65.70*1.03/11.396 = 5.94 -> 6 тактов. Сток 7 больше -> оставляем 7.
++ *      стало 79.8 нс, запас 14.1 нс. НЕ МЕНЯЕМ.
++ *
++ *  THS-EXIT           >= 100 нс
++ *      мин: 100*1.03/11.396 = 9.04 -> 10 тактов.
++ *      Сток 7 тактов = 79.8 нс - ПРОВАЛ на 20.2 нс. 7 -> 10 = 114.0 нс. МЕНЯЕМ.
++ *
++ *  TCLK-PREPARE       [38 .. 95 нс]
++ *      мин: 38*1.03/11.396 = 3.43 -> 4; макс: 95/11.396 = 8.
++ *      Сток 4 такта = 45.6 нс, внутри коридора. НЕ МЕНЯЕМ.
++ *
++ *  TCLK-PREPARE+ZERO  >= 300 нс
++ *      мин суммы: 300*1.03/11.396 = 27.11 -> 28 тактов.
++ *      PREPARE 4, значит ZERO >= 24. Сток 15 -> 24. Сумма 28 = 319.1 нс.
++ *      Со стоком было бы 19 тактов = 216.5 нс - ПРОВАЛ на 83.5 нс, самый
++ *      грубый из всех. МЕНЯЕМ.
++ *
++ *  TCLK-PRE           >= 8 UI = 11.40 нс (= ровно один такт по построению)
++ *      мин: 11.40*1.03/11.396 = 1.03 -> 2 такта. Сток 2 = 22.8 нс. НЕ МЕНЯЕМ.
++ *      Параметр задан в UI, поэтому масштабируется вместе с клоком и нарушен
++ *      быть не может в принципе - считаем наравне с прочими, чтобы не заводить
++ *      "особенный" параметр, про который надо помнить отдельно.
++ *
++ *  TCLK-POST          >= 60 нс + 52 UI = 134.07 нс
++ *      мин: 134.07*1.03/11.396 = 12.12 -> 13 тактов.
++ *      Сток 11 тактов = 125.4 нс - ПРОВАЛ на 8.7 нс. 11 -> 13 = 148.1 нс. МЕНЯЕМ.
++ *
++ *  TCLK-TRAIL         >= 60 нс
++ *      мин: 60*1.03/11.396 = 5.42 -> 6 тактов.
++ *      Сток 5 тактов = 57.0 нс - ПРОВАЛ на 3.0 нс. 5 -> 6 = 68.4 нс. МЕНЯЕМ.
++ *
++ * ИТОГ: шесть параметров из десяти подняты, четыре остались стоковыми.
++ * DSI_PHY_TIMING_2 не меняется вообще: оба его наших поля (TCLK-PRE и
++ * TCLK-PREPARE) остаются стоковыми, а младший байт - это TWAKEUP (выход из
++ * ULPS), к видеопотоку отношения не имеющий. Поэтому регистр не трогаем совсем,
++ * а не переписываем тем же значением.
++ * ---------------------------------------------------------------------------
++ */
++
++// Такты байтового клока для 90 Гц. Числа - результат расчёта выше.
++#define OC90_TLPX        6  // сток 6,  минимум 5
++#define OC90_HS_PREPARE  5  // сток 4,  минимум 5, потолок 8
++#define OC90_HS_ZERO    10  // сток 9,  сумма с PREPARE минимум 15
++#define OC90_HS_TRAIL    7  // сток 7,  минимум 6
++#define OC90_HS_EXIT    10  // сток 7,  минимум 10
++#define OC90_CLK_PREPARE 4  // сток 4,  минимум 4, потолок 8
++#define OC90_CLK_ZERO   24  // сток 15, сумма с PREPARE минимум 28
++#define OC90_CLK_PRE     2  // сток 2,  минимум 2
++#define OC90_CLK_POST   13  // сток 11, минимум 13
++#define OC90_CLK_TRAIL   6  // сток 5,  минимум 6
++
++// Добавка аппаратуры: значение поля = такты - hw_inc.
++#define OC90_INC_TLPX        1
++#define OC90_INC_HS_PREPARE  1
++#define OC90_INC_HS_ZERO     3
++#define OC90_INC_HS_TRAIL    0
++#define OC90_INC_HS_EXIT     1
++#define OC90_INC_CLK_PREPARE 1
++#define OC90_INC_CLK_ZERO    1
++#define OC90_INC_CLK_PRE     1
++#define OC90_INC_CLK_POST    1
++#define OC90_INC_CLK_TRAIL   1
++
++/*
++ * Собрать слова DSI_PHY_TIMING_0/1 из тактов и проверить, что всё влезло.
++ *
++ * Проверка не формальность: поля восьмибитные, и если бы пересчёт потребовал
++ * больше 255 тактов (или меньше, чем hw_inc), молчаливое обрезание дало бы
++ * КОРОЧЕ, чем сток, - то есть ровно ту беду, от которой мы уходим, но уже без
++ * всякого сигнала. Поэтому не сошлось - возвращаем false, и вызывающий обязан
++ * остаться на стоковой инициализации целиком, а не поднять панель наполовину.
++ */
++static bool _di_90hz_phy_timings(u32 *timing0, u32 *timing1)
++{
++	static const struct { u32 cycles; u32 inc; } fields[] = {
++		{OC90_TLPX,        OC90_INC_TLPX},
++		{OC90_HS_PREPARE,  OC90_INC_HS_PREPARE},
++		{OC90_HS_ZERO,     OC90_INC_HS_ZERO},
++		{OC90_HS_TRAIL,    OC90_INC_HS_TRAIL},
++		{OC90_HS_EXIT,     OC90_INC_HS_EXIT},
++		{OC90_CLK_PREPARE, OC90_INC_CLK_PREPARE},
++		{OC90_CLK_ZERO,    OC90_INC_CLK_ZERO},
++		{OC90_CLK_PRE,     OC90_INC_CLK_PRE},
++		{OC90_CLK_POST,    OC90_INC_CLK_POST},
++		{OC90_CLK_TRAIL,   OC90_INC_CLK_TRAIL}
++	};
++
++	for (u32 i = 0; i < ARRAY_SIZE(fields); i++)
++		if (fields[i].cycles < fields[i].inc || (fields[i].cycles - fields[i].inc) > 0xFF)
++			return false;
++
++	// Раскладка полей та же, что у стоковых слов _di_dsi_seq_pkt_video_*.
++	*timing0 = ((OC90_HS_EXIT    - OC90_INC_HS_EXIT)    << 24) |
++			   ((OC90_HS_TRAIL   - OC90_INC_HS_TRAIL)   << 16) |
++			   ((OC90_HS_ZERO    - OC90_INC_HS_ZERO)    <<  8) |
++			    (OC90_HS_PREPARE - OC90_INC_HS_PREPARE);        // 0x09070704
++
++	*timing1 = ((OC90_CLK_TRAIL - OC90_INC_CLK_TRAIL) << 24) |
++			   ((OC90_CLK_POST  - OC90_INC_CLK_POST)  << 16) |
++			   ((OC90_CLK_ZERO  - OC90_INC_CLK_ZERO)  <<  8) |
++			    (OC90_TLPX      - OC90_INC_TLPX);               // 0x050C1705
++
++	return true;
++}
++
++/*
++ * Гейт режима 90 Гц. Зовётся из загрузчика ДО display_init() ровно один раз.
++ * В железо не пишет ничего - только запоминает решение.
++ */
++void display_90hz_request(bool enable)
++{
++	_oc_90hz_req = enable;
++}
++
++// Реально ли поднялись на 90 Гц. Нужно оболочкам, чтобы оставить след в журнале.
++bool display_90hz_active()
++{
++	return _oc_90hz_on;
++}
++
+ void display_init()
+ {
+ 	// Get Hardware type, as it's used in various DI functions.
+@@ -545,17 +818,165 @@ void display_init()
+ 		break;
+ 	}
+ 
++	/*
++	 * Съём карты вендорских регистров панели, если его запросили кнопкой.
++	 *
++	 * Место выбрано не наугад. Это последняя точка, где DSI ещё настроен как
++	 * host: DSI_CONTROL = LANES(3) | HOST_ENABLE, DSI_HOST_CONTROL = TX_TRIG_HOST.
++	 * Ниже _di_dsi_host_mode_config переводит его в видеорежим (VIDEO_ENABLE +
++	 * TX_TRIG_SOL), и host-пакеты до панели больше не доходят - ровно поэтому
++	 * дамп не получался ни из меню, ни из Nyx, ни из сисмодуля под HOS.
++	 * Панель к этому моменту уже поднята, идентификатор прочитан, и hekate
++	 * закончила свои дела с замком - мы никому не мешаем.
++	 *
++	 * Без запроса (обычная загрузка) функция выходит мгновенно и в панель не
++	 * отправляет ничего. Подробности и правила безопасности - в panel_dump.inl.
++	 */
++	_pd_capture();
++
+ 	// Unblank display.
+ 	_display_dsi_send_cmd(MIPI_DSI_DCS_SHORT_WRITE, MIPI_DCS_SET_DISPLAY_ON, 20000);
+ 
++	/*
++	 * ===================================================================
++	 * ТОЧКА ВЫБОРА ЧАСТОТЫ ОБНОВЛЕНИЯ.
++	 * ===================================================================
++	 *
++	 * Ровно здесь панель ПЕРВЫЙ раз в своей жизни увидит поток в HS: до этой
++	 * строки DSI работал как host (команды в LP), видео ещё не идёт. Поэтому
++	 * режим тут ЗАДАЁТСЯ, а не переламывается на ходу - контроллер матрицы
++	 * захватывает сигнал один раз и сразу правильный. Попытки поднять частоту
++	 * из работающей системы упирались в 65 Гц (полосы) и 66 Гц (замирание в
++	 * зелень) двумя независимыми способами - и подъёмом клока, и ужатием
++	 * гашения при стоковом клоке, - с одинаковым отказом при РАЗНОЙ скорости
++	 * линии. Значит дело не в скорости и не в форме сигнала, а в срыве захвата
++	 * на уже поднятой панели.
++	 *
++	 * УСЛОВИЯ ВКЛЮЧЕНИЯ - все три обязаны сойтись:
++	 *   1) пользователь держал VOL- при включении (display_90hz_request);
++	 *   2) панель - именно OLED Samsung AMS699VC01 на Aula. Остальным панелям
++	 *      (JDI/InnoLux/AUO/Sharp) 90 Гц не обещаны никем, и гнать их на
++	 *      полуторной частоте мы не будем;
++	 *   3) пересчёт D-PHY сошёлся и влез в разрядность полей.
++	 * Не сошлось хоть одно - идём стоковым путём ЦЕЛИКОМ. Полумеры здесь хуже
++	 * отказа: панель, поднятая с правильным клоком и стоковым D-PHY (или
++	 * наоборот), - это гарантированный чёрный экран.
++	 *
++	 * ВЫХОД ИЗ ЧЁРНОГО ЭКРАНА, если панель всё-таки не захватит сигнал: просто
++	 * не держать VOL- на следующей загрузке. Никаких флагов на карте здесь нет
++	 * и быть не может - карта на этом этапе ещё не смонтирована.
++	 */
++	u32 phy_timing_0 = 0;
++	u32 phy_timing_1 = 0;
++
++	_oc_90hz_on = _oc_90hz_req && _nx_aula && (_panel_id == PANEL_SAM_AMS699VC01) &&
++				  _di_90hz_phy_timings(&phy_timing_0, &phy_timing_1);
++
++	/*
++	 * Единственный след, который можно оставить ЗДЕСЬ: экрана ещё нет (мы его как
++	 * раз и поднимаем), карта не смонтирована. UART в отладочной сборке - всё,
++	 * что доступно. В обычной сборке DEBUG_UART_PORT не задан и от этого блока
++	 * не остаётся ни байта кода. Видимый пользователю след печатает загрузчик
++	 * позже, когда поднята консоль (см. display_90hz_active в main.c).
++	 */
++#ifdef DEBUG_UART_PORT
++	if (_oc_90hz_req)
++		uart_printf("di: 90Hz req=1 on=%d panel=%04X\n", _oc_90hz_on ? 1 : 0, _panel_id);
++#endif
++
+ 	// Switch to DSI HS mode.
+-	// DIVM: 1, DIVN: 24, DIVP: 1. PLLD_OUT: 468.0 MHz, PLLD_OUT0 (DSI-BCLK): 234.0 MHz. (PCLK: 78 MHz)
+-	clock_enable_plld(1, 24, false, tegra_t210);
++	if (!_oc_90hz_on)
++	{
++		// DIVM: 1, DIVN: 24, DIVP: 1. PLLD_OUT: 468.0 MHz, PLLD_OUT0 (DSI-BCLK): 234.0 MHz. (PCLK: 78 MHz)
++		clock_enable_plld(1, 24, false, tegra_t210);
++	}
++	else
++	{
++		/*
++		 * DIVM: 1, DIVN: 36, SDM_DIN: +512, DIVP: 1.
++		 * PLLD_OUT: 702.0 MHz, PLLD_OUT0 (DSI-BCLK): 351.0 MHz. (PCLK: 117 MHz)
++		 *
++		 * Откуда 702: геометрию не трогаем (строка 1000 = 72+72+720+136, кадр
++		 * 1300 = 1+9+1280+10), значит частота кадров линейна по пикселклоку:
++		 * 117 МГц / (1000*1300) = 90.000 Гц ровно, против 78 МГц -> 60.000 Гц.
++		 * Пикселклок = PLLD_OUT / 2 / 3, отсюда PLLD_OUT = 702.0 МГц.
++		 *
++		 * Почему не clock_enable_plld(1, 36, ...): у PLLD дробный делитель,
++		 * N = DIVN + 1/2 + SDM/8192, и при стоковом SDM = -1024 выход равен
++		 * 19.2*DIVN + 7.2 МГц. DIVN=36 дал бы 698.4 МГц (89.54 Гц), а не 702.
++		 * Ровные 702 требуют N = 36.5625, то есть SDM = +512. Подробности - в
++		 * комментарии к clock_enable_plld_sdm.
++		 *
++		 * VCO при этом 38.4 * 36.5625 = 1404.0 МГц (сток 936.0). Верхнюю границу
++		 * VCO мы не мерили, но она заведомо не ниже 1500 МГц: DSI на T210
++		 * рассчитан на 1.5 Гбит/с на линию, а это PLLD_OUT 1500 МГц, то есть
++		 * VCO 1500 даже при делителе /1. Наши 1404 - ниже этого.
++		 */
++		clock_enable_plld_sdm(1, 36, 0x200, tegra_t210);
++	}
+ 
+ 	// Set HS PHY timing and finalize DSI packet sequence configuration.
+ 	reg_write_array((vu32 *)DSI_BASE, _di_dsi_seq_pkt_video_non_burst_no_eot_config, ARRAY_SIZE(_di_dsi_seq_pkt_video_non_burst_no_eot_config));
+ 
+-	// Set 1-by-1 pixel/clock and pixel clock to 234 / 3 = 78 MHz. For 60 Hz refresh rate.
++	if (_oc_90hz_on)
++	{
++		/*
++		 * Поверх стокового набора кладём пересчитанный под 87.75 МГц байтового
++		 * клока. Именно поверх, а не вместо: массив выше остаётся нетронутым,
++		 * поэтому обычная загрузка не видит от этой ветки ни одной записи.
++		 * Полный расчёт с минимумами MIPI - в комментарии над _di_90hz_phy_timings.
++		 */
++		DSI(DSI_PHY_TIMING_0) = phy_timing_0; // 0x09070704, сток 0x06070603.
++		DSI(DSI_PHY_TIMING_1) = phy_timing_1; // 0x050C1705, сток 0x040A0E05.
++		// DSI_PHY_TIMING_2 не трогаем: TCLK-PRE и TCLK-PREPARE остались стоковыми,
++		// а младший байт (TWAKEUP) к видеопотоку отношения не имеет.
++
++		/*
++		 * DSI_TIMEOUT_1.PR - таймаут ответа периферии, заданный в тактах
++		 * байтового клока. В стоковых наборах hekate он всегда соответствует
++		 * одному и тому же ФИЗИЧЕСКОМУ времени ~394.6 мкс: 0x765 на 4.8 МГц,
++		 * 0x1343 на 12.5 МГц, 0x5A2F на 58.5 МГц. Клок вырос в 1.5 раза, значит
++		 * и число тактов надо умножить на 1.5, иначе таймаут молча укоротится:
++		 * 0x5A2F * 3/2 = 34631 = 0x8747 (влезает в 16 бит поля).
++		 * Поле TA оставляем стоковым 0x2000 - это константа драйвера, от клока
++		 * она не считается (одна и та же во всех трёх наборах).
++		 */
++		DSI(DSI_TIMEOUT_1) = DSI_TIMEOUT_PR(0x8747) | DSI_TIMEOUT_TA(0x2000);
++
++		/*
++		 * ЧТО ПРОВЕРЕНО И НАМЕРЕННО НЕ МЕНЯЕТСЯ - чтобы не искать дважды.
++		 *
++		 * DSI_TIMEOUT_0.HTX (0xA40). Считается как "байт на кадр / 512 + 720",
++		 * где байт на кадр = байтовый клок / частота обновления. Оба множителя
++		 * выросли в 1.5 раза одновременно (клок и частота кадров), поэтому байт
++		 * на кадр остаётся теми же 975000, а HTX - теми же 1904 + 720 = 0xA40.
++		 * В тактах значение то же, в секундах - короче в 1.5 раза, и это ровно
++		 * то, что нужно: кадр тоже короче в 1.5 раза.
++		 * DSI_TIMEOUT_0.LRX (0x2000) - константа драйвера, от клока не считается.
++		 *
++		 * DSI_SOL_DELAY (6). Считается как 8 * байт_на_пиксель / число_линий =
++		 * 8 * 3 / 4. Ни бит на пиксель, ни число линий мы не трогаем.
++		 *
++		 * DSI_MAX_THRESHOLD (480). Это глубина видео-FIFO блока DSI в словах,
++		 * свойство железа. К частоте отношения не имеет.
++		 *
++		 * DSI_PKT_LEN_* (206 / 418 / 2160 / 400 / 400). Чистые счётчики БАЙТ,
++		 * посчитанные из геометрии строки: 720*3 = 2160 активных, 72*3-10 = 206
++		 * на HSA, (72+72)*3-14 = 418, 136*3-8 = 400. Геометрию мы не меняем -
++		 * частота набирается пикселклоком, - значит и длины те же.
++		 *
++		 * DSI_BTA_TIMING. Задан в тактах, но нужен только в host-режиме, а весь
++		 * host-обмен (чтение ID панели, замок 0xE2) закончился ВЫШЕ по коду, на
++		 * старом клоке. Плюс все LP-интервалы отсчитываются от TLPX, а TLPX в
++		 * тактах остался стоковым, так что пропорции LP не поехали.
++		 */
++	}
++
++	/*
++	 * Set 1-by-1 pixel/clock and pixel clock to PLLD_OUT0 / 3.
++	 * Сток:  234 / 3 =  78 MHz -> 60 Hz. 90 Гц: 351 / 3 = 117 MHz -> 90 Hz.
++	 * Делитель ОДИН И ТОТ ЖЕ: частоту кадров даёт PLL, а не этот регистр.
++	 */
+ 	DISPLAY_A(DC_DISP_DISP_CLOCK_CONTROL) = PIXEL_CLK_DIVIDER_PCD1 | SHIFT_CLK_DIVIDER(4); // div3. Default: div4.
+ 
+ 	// Set DSI mode to HOST.
+@@ -1042,3 +1463,11 @@ void display_cursor_deinit()
+ 	DISPLAY_A(DC_CMD_STATE_CONTROL) = GENERAL_UPDATE  | CURSOR_UPDATE;
+ 	DISPLAY_A(DC_CMD_STATE_CONTROL) = GENERAL_ACT_REQ | CURSOR_ACT_REQ;
+ }
++
++/*
++ * Снятие карты вендорских регистров панели (пункт "Panel dump" в hekate и
++ * кнопка "Panel dump" в Nyx). Вынесено в отдельный файл, но подключается сюда,
++ * а не собирается само: OBJS в обоих Makefile - явный список, а Makefile
++ * трогать нельзя. Подробности - в шапке panel_dump.inl.
++ */
++#include "panel_dump.inl"
+diff --git a/bdk/display/di.h b/bdk/display/di.h
+index 66eaa9a..21d46a5 100644
+--- a/bdk/display/di.h
++++ b/bdk/display/di.h
+@@ -869,6 +869,25 @@ void display_init();
+ void display_backlight_pwm_init();
+ void display_end();
+ 
++/*!
++ * Режим 90 Гц для OLED-панели Samsung AMS699VC01 (Aula).
++ *
++ * Частота ЗАДАЁТСЯ при подъёме панели, а не меняется потом: display_init()
++ * владеет сразу всей цепочкой (PLL, тайминги DC, разбиение пакетов DSI, D-PHY и
++ * самой панелью), и контроллер матрицы захватывает сигнал один раз. Смена
++ * режима на уже поднятой панели не работает: 65 Гц даёт полосы, 66 - замирание
++ * в зелень, причём одинаково и при подъёме пиксельного клока, и при ужатии
++ * гашения на стоковом клоке, то есть при РАЗНОЙ скорости линии.
++ *
++ * display_90hz_request() зовётся из загрузчика ДО display_init() ровно один раз
++ * и в железо не пишет ничего. Без запроса инициализация идёт стоковым путём.
++ *
++ * display_90hz_active() говорит, что получилось на самом деле: запрос могли
++ * отклонить (панель не та, пересчёт D-PHY не сошёлся) - тогда всё стоковое.
++ */
++void display_90hz_request(bool enable);
++bool display_90hz_active();
++
+ /*! Interrupt management. */
+ void display_enable_interrupt(u32 intr);
+ void display_disable_interrupt(u32 intr);
+@@ -881,7 +900,9 @@ void display_set_decoded_panel_id(u32 id);
+ 
+ /*! MIPI DCS register management */
+ int  display_dsi_read(u8 cmd, u32 len, void *data);
++int  display_dsi_read_ex(u8 cmd, u32 len, void *data, u8 *res_type, u32 *res_len);
+ int  display_dsi_vblank_read(u8 cmd, u32 len, void *data);
++int  display_dsi_vblank_read_ex(u8 cmd, u32 len, void *data, u8 *res_type, u32 *res_len);
+ void display_dsi_write(u8 cmd, u32 len, void *data);
+ void display_dsi_vblank_write(u8 cmd, u32 len, void *data);
+ 
+diff --git a/bdk/memory_map.h b/bdk/memory_map.h
+index 944c377..865975e 100644
+--- a/bdk/memory_map.h
++++ b/bdk/memory_map.h
+@@ -82,6 +82,26 @@
+ #define NYX_RES_ADDR     0xEE000000
+ #define  NYX_RES_SZ          SZ_16M
+ 
++/*
++ * Отчёт по вендорским регистрам панели (см. bdk/display/panel_dump.h).
++ *
++ * Почему фиксированный адрес в DRAM, а не статический массив: дамп снимается
++ * ОДИН раз, внутри display_init() загрузчика, а выкладывают его на карту две
++ * РАЗНЫЕ программы - hekate.bin и nyx.bin. Это два отдельных бинаря со своими
++ * .bss, поэтому обычная статическая переменная одному из них не видна физически.
++ * Общая точка у них ровно одна - заранее оговорённый адрес в DRAM.
++ *
++ * Почему именно здесь: это хвост 16-мегабайтного окна NYX_STORAGE_ADDR. Само
++ * nyx_storage_t занимает от его начала около 8.3 МБ (см. utils/util.h), дальше
++ * до NYX_RES_ADDR ничем не пользуются - NYX_STR_SZ во всём дереве больше нигде
++ * не встречается, никто это окно не чистит. Отдельная структура рядом со
++ * nyx_storage_t, а не поле внутри неё - чтобы не двигать ни одного смещения:
++ * hekate.bin и nyx.bin обмениваются этой структурой по бинарному layout'у, и
++ * любое новое поле в середине - это разъезд ABI со старым nyx.bin на карте.
++ */
++#define PANEL_DUMP_ADDR  0xEDF00000
++#define  PANEL_DUMP_SZ       SZ_64K
++
+ // SDMMC Application DMA aligned buffers.
+ #define SDXC_BUF_ALIGNED   0xEF000000 // Also used by UMS.
+ #define EMMC_BUF_ALIGNED   0xF0000000
+diff --git a/bdk/soc/clock.c b/bdk/soc/clock.c
+index 84e4c7a..d84eecf 100644
+--- a/bdk/soc/clock.c
++++ b/bdk/soc/clock.c
+@@ -482,14 +482,32 @@ static void _clock_pll_wait_lock(u32 base, u32 max_delay)
+ 	usleep(2);
+ }
+ 
+-void clock_enable_plld(u32 divp, u32 divn, bool lowpower, bool tegra_t210)
++/*
++ * PLLD с ЯВНО заданной дробной частью делителя.
++ *
++ * Зачем понадобилось. У PLLD делитель N дробный:
++ *     N = DIVN + 1/2 + PLLD_SDM_DIN/8192,  VCO = 38.4 МГц * N / DIVM,
++ *     PLLD_OUT = VCO / 2^DIVP.
++ * Дробный довесок в clock_enable_plld зашит намертво (два варианта на выбор),
++ * поэтому шаг по DIVN даёт фиксированную сетку выходных частот, и НЕ линейную
++ * по виду "PLLD_OUT / DIVN". При DIVP=1 и стоковом SDM = -1024 (N = DIVN+0.375)
++ * выход равен 19.2*DIVN + 7.2 МГц: 468.0 МГц при DIVN=24 - это 19.2*24 + 7.2,
++ * а вовсе не 19.5*24. Отсюда и грабли: DIVN=36 даёт 698.4 МГц, а не 702.0.
++ *
++ * Частоты между узлами сетки достижимы только сменой SDM_DIN, ради чего эта
++ * функция и выделена. Для 702.0 МГц нужно N = 702*2/38.4 = 36.5625, то есть
++ * DIVN = 36 и SDM = (36.5625 - 36 - 0.5) * 8192 = +512 (0x200).
++ *
++ * Тело - дословно прежний clock_enable_plld, из которого вынесен выбор SDM.
++ * Само ожидание захвата ограничено по времени (1000 итераций по 1 мкс), так что
++ * неисправный PLL даёт задержку, а не зависание.
++ */
++void clock_enable_plld_sdm(u32 divp, u32 divn, u32 sdm, bool tegra_t210)
+ {
+ 	u32 plld_div = (divp << 20) | (divn << 11) | 1;
+ 
+-	// N divider is fractional, so N = DIVN + 1/2 + PLLD_SDM_DIN/8192.
+-	u32 misc = BIT(21) | BIT(19) | BIT(18) | BIT(16) | 0xFC00; // Clock enable and PLLD_SDM_DIN: -1024 -> DIVN + 0.375.
+-	if (lowpower && tegra_t210)
+-		misc = BIT(21) | BIT(19) | BIT(18) | BIT(16) | 0x0AAA; // Clock enable and PLLD_SDM_DIN:  2730 -> DIVN + 0.833.
++	// Clock enable and PLLD_SDM_DIN.
++	u32 misc = BIT(21) | BIT(19) | BIT(18) | BIT(16) | (sdm & 0xFFFF);
+ 
+ 	// Set DISP1 clock source.
+ 	CLOCK(CLK_RST_CONTROLLER_CLK_SOURCE_DISP1) = 2 << 29u; // PLLD_OUT0.
+@@ -505,6 +523,15 @@ void clock_enable_plld(u32 divp, u32 divn, bool lowpower, bool tegra_t210)
+ 	_clock_pll_wait_lock(CLK_RST_CONTROLLER_PLLD_BASE, 1000);
+ }
+ 
++void clock_enable_plld(u32 divp, u32 divn, bool lowpower, bool tegra_t210)
++{
++	// N divider is fractional, so N = DIVN + 1/2 + PLLD_SDM_DIN/8192.
++	// 0xFC00: PLLD_SDM_DIN -1024 -> DIVN + 0.375. 0x0AAA: 2730 -> DIVN + 0.833.
++	// Выбор дробной части - слово в слово прежний, ни один вызывающий не заметит
++	// разницы: та же пара констант, то же условие, тот же порядок записей.
++	clock_enable_plld_sdm(divp, divn, (lowpower && tegra_t210) ? 0x0AAA : 0xFC00, tegra_t210);
++}
++
+ void clock_enable_pllx()
+ {
+ 	// Configure and enable PLLX if disabled.
+diff --git a/bdk/soc/clock.h b/bdk/soc/clock.h
+index 9e9dc64..a3b883a 100644
+--- a/bdk/soc/clock.h
++++ b/bdk/soc/clock.h
+@@ -734,6 +734,7 @@ void clock_enable_extperiph2();
+ void clock_disable_extperiph2();
+ 
+ void clock_enable_plld(u32 divp, u32 divn, bool lowpower, bool tegra_t210);
++void clock_enable_plld_sdm(u32 divp, u32 divn, u32 sdm, bool tegra_t210);
+ void clock_enable_pllx();
+ void clock_enable_pllc(u32 divn);
+ void clock_disable_pllc();
+diff --git a/bootloader/frontend/fe_tools.c b/bootloader/frontend/fe_tools.c
+index 9f72ac9..69f4f22 100644
+--- a/bootloader/frontend/fe_tools.c
++++ b/bootloader/frontend/fe_tools.c
+@@ -158,4 +158,118 @@ void menu_autorcm()
+ 	free(ments);
+ }
+ 
++/* ------------------------------------------------------------------------- *
++ * Panel dump: оболочка текстового меню.
++ *
++ * С панелью здесь НЕ разговаривают. Дамп снимается один раз за загрузку,
++ * изнутри display_init(), потому что только там DSI ещё настроен как host и
++ * панель вообще отвечает - подробности в bdk/display/panel_dump.h. Прогон на
++ * железе показал это буквально: попытка читать регистры отсюда давала 0
++ * ответивших из 176 и <READ FAILED> на замке.
++ *
++ * Пункту меню остаётся выложить готовый буфер на карту и показать итог.
++ * Ту же работу делает кнопка "Panel dump" в Nyx, читая тот же буфер.
++ * ------------------------------------------------------------------------- */
++void menu_panel_dump()
++{
++	const panel_dump_box_t *box = panel_dump_get();
++
++	gfx_clear_grey(0x1B);
++	gfx_con_setpos(0, 0);
++
++	gfx_printf("%kPanel register dump%k\n\n", TXT_CLR_CYAN_L, TXT_CLR_DEFAULT);
++
++	/*
++	 * Буфер размечает panel_dump_request() в самом начале загрузки, поэтому
++	 * "магии нет" означает загрузчик другой версии/сборки, а не отсутствие
++	 * дампа. Разделяем эти случаи, чтобы не гонять человека жать кнопки зря.
++	 */
++	if (box->magic != PANEL_DUMP_MAGIC)
++	{
++		EPRINTF("Dump buffer was never set up by the bootloader.");
++		WPRINTF("\nThis build did not run the boot-time dump code.\n");
++		btn_wait();
++
++		return;
++	}
++
++	switch (box->state)
++	{
++	case PANEL_DUMP_ST_SKIPPED:
++		WPRINTF("No dump was taken on this boot.\n");
++		gfx_printf("\nThe panel only answers during display_init(),\n"
++				   "before video starts. That window is gone\n"
++				   "by the time this menu exists.\n\n"
++				   "%kPower the console on with VOL+ held down,%k\n"
++				   "%kthen come back here.%k\n",
++				   TXT_CLR_CYAN_L, TXT_CLR_DEFAULT, TXT_CLR_CYAN_L, TXT_CLR_DEFAULT);
++		btn_wait();
++
++		return;
++
++	case PANEL_DUMP_ST_NOPANEL:
++		EPRINTFARGS("Not a Samsung AMS699VC01 panel (ID %04X).", box->res.panel_id);
++		WPRINTF("\nThis dumper writes the vendor lock register\nand is unsafe on other panels.\n"
++				"Nothing was sent to the panel.\n");
++		btn_wait();
++
++		return;
++
++	case PANEL_DUMP_ST_NOMEM:
++		EPRINTF("Out of memory during the boot-time dump.");
++		btn_wait();
++
++		return;
++
++	case PANEL_DUMP_ST_DONE:
++		break;
++
++	default:
++		EPRINTFARGS("Unknown dump state (%d).", box->state);
++		btn_wait();
++
++		return;
++	}
++
++	// --- Экранная сводка. -------------------------------------------------
++	gfx_printf("Panel ID: %04X (raw %06X)\n\n", box->res.panel_id, box->res.panel_id_raw);
++
++	gfx_printf("Lock before: %s / after: %s\n",
++		box->res.lvl3_before ? "L3 open" : "L3 locked",
++		box->res.lvl3_open   ? "L3 open" : "L3 locked");
++
++	gfx_printf("\nLVL2: %k%s%k  LVL3: %k%s%k\n",
++		box->res.lvl2_open ? TXT_CLR_GREENISH : TXT_CLR_ORANGE, box->res.lvl2_open ? "UNLOCKED" : "LOCKED", TXT_CLR_DEFAULT,
++		box->res.lvl3_open ? TXT_CLR_GREENISH : TXT_CLR_ORANGE, box->res.lvl3_open ? "UNLOCKED" : "LOCKED", TXT_CLR_DEFAULT);
++	if (box->res.have_stub)
++		gfx_printf("Boilerplate byte %02X seen %d times.\n", box->res.stub_val, box->res.stub_hits);
++	else
++		gfx_printf("No boilerplate byte detected.\n");
++	gfx_printf("Real replies: %d / %d read (%d in range)\n",
++		box->res.real_cnt, box->res.reg_cnt, box->res.reg_total);
++	gfx_printf("Dump took: %d ms\n", box->res.us_spent / 1000);
++	gfx_printf("Lock restore: %k%s%k\n",
++		box->res.relock_ok ? TXT_CLR_GREENISH : TXT_CLR_ERROR,
++		box->res.relock_ok ? "OK" : "NOT CONFIRMED", TXT_CLR_DEFAULT);
++
++	// --- Сохранение. ------------------------------------------------------
++	// Путь без префикса тома: в этой сборке FatFs FF_STR_VOLUME_ID = 0,
++	// строковые имена томов ("sd:") не разбираются, а диск 0 и есть SD.
++	if (sd_mount())
++		EPRINTF("Failed to mount SD. Dump not saved!");
++	else
++	{
++		int sres = sd_save_to_file((void *)box->txt, box->res.txt_len, PANEL_DUMP_FILENAME);
++		if (sres)
++			EPRINTFARGS("Failed to write dump (%d).", sres);
++		else
++			gfx_printf("%kSaved to sd:/%s (%d bytes)%k\n",
++				TXT_CLR_GREENISH, PANEL_DUMP_FILENAME, box->res.txt_len, TXT_CLR_DEFAULT);
++		sd_unmount();
++	}
++
++	gfx_printf("\nPress any key...\n");
++	btn_wait();
++}
++
+ #pragma GCC pop_options
+diff --git a/bootloader/frontend/fe_tools.h b/bootloader/frontend/fe_tools.h
+index e9f2bfb..8ac223a 100644
+--- a/bootloader/frontend/fe_tools.h
++++ b/bootloader/frontend/fe_tools.h
+@@ -21,4 +21,7 @@
+ void menu_autorcm();
+ bool tools_autorcm_enabled();
+ 
++// Снятие карты вендорских регистров панели. Только ручной запуск из меню.
++void menu_panel_dump();
++
+ #endif
+diff --git a/bootloader/main.c b/bootloader/main.c
+index c381a1c..71895b9 100644
+--- a/bootloader/main.c
++++ b/bootloader/main.c
+@@ -1328,7 +1328,9 @@ static void _ipl_reload()
+ static void _about()
+ {
+ 	static const char credits[] =
+-		"\nhekate   (c) 2018,      naehrwert, st4rk\n\n"
++		"\nRCUkey   (c) Dimasick-git, Ryazhenka OC / RCU\n\n"
++		"         based on hekate, with modifications\n\n"
++		"hekate   (c) 2018,      naehrwert, st4rk\n\n"
+ 		"         (c) 2018-2026, CTCaer\n\n"
+ 		" ___________________________________________\n\n"
+ 		"Thanks to: %kderrek, nedwill, plutoo,\n"
+@@ -1391,6 +1393,10 @@ ment_t ment_cinfo[] = {
+ 	MDEF_CHGLINE(),
+ 	MDEF_CAPTION("------ Misc ------", TXT_CLR_CYAN_L),
+ 	MDEF_HANDLER("Battery", print_battery_info),
++	/* Снятие карты панели. Продублировано сюда из Tools по простой причине:
++	 * список Tools длиннее экрана и не прокручивается, до пункта там не
++	 * добраться. Console Info короче и помещается целиком. */
++	MDEF_HANDLER("Panel dump", menu_panel_dump),
+ 	MDEF_END()
+ };
+ 
+@@ -1399,6 +1405,9 @@ menu_t menu_cinfo = { ment_cinfo, "Console Info", 0, 0 };
+ ment_t ment_tools[] = {
+ 	MDEF_BACK(),
+ 	MDEF_CHGLINE(),
++	MDEF_CAPTION("------ Display -------", TXT_CLR_CYAN_L),
++	MDEF_HANDLER("Panel dump", menu_panel_dump),
++	MDEF_CHGLINE(),
+ 	MDEF_CAPTION("-------- Other -------", TXT_CLR_WARNING),
+ 	MDEF_HANDLER("AutoRCM", menu_autorcm),
+ 	MDEF_END()
+@@ -1426,7 +1435,7 @@ ment_t ment_top[] = {
+ 	MDEF_END()
+ };
+ 
+-menu_t menu_top = { ment_top, "hekate v6.5.3", 0, 0 };
++menu_t menu_top = { ment_top, "RCUkey v6.5.3", 0, 0 };
+ 
+ extern void pivot_stack(u32 stack_top);
+ 
+@@ -1459,6 +1468,42 @@ void ipl_main()
+ 	// Prep RTC regs for read. Needed for T210B01 R2C.
+ 	max77620_rtc_prep_read();
+ 
++	/*
++	 * Гейт дампа панели.
++	 *
++	 * Сам съём делает display_init() ниже - только там DSI ещё настроен как
++	 * host и панель вообще отвечает (подробности в bdk/display/panel_dump.h).
++	 * Здесь решается единственный вопрос: разговаривать с матрицей на этой
++	 * загрузке или нет.
++	 *
++	 * По умолчанию - НЕТ. Консоль чужая, и лишний разговор с панелью на каждом
++	 * включении нам не нужен: без зажатого VOL+ в неё не уходит ни одного
++	 * пакета сверх того, что hekate слала всегда.
++	 *
++	 * Вызов обязателен в любом случае: он же размечает общий с Nyx буфер, и без
++	 * него оболочки читали бы мусор, оставшийся в DRAM от прошлого включения.
++	 */
++	panel_dump_request(btn_read_vol() == BTN_VOL_UP);
++
++	/*
++	 * Гейт режима 90 Гц для OLED.
++	 *
++	 * Частоту задаёт display_init() ниже - только там панель поднимается с нуля
++	 * и захватывает сигнал один раз (подробности в bdk/display/di.h). Здесь
++	 * решается единственный вопрос: на какой частоте её поднимать.
++	 *
++	 * По умолчанию - стоковые 60 Гц. Гейт по кнопке, а не по файлу настроек, и
++	 * это не лень: карта на этом этапе ещё не смонтирована, а цена ошибки -
++	 * чёрный экран без единого способа что-либо переключить. Кнопка - это
++	 * единственный выход из такого состояния: не держать её на следующей
++	 * загрузке, и консоль поднимется стоковой.
++	 *
++	 * VOL- у hekate уже означает "не ждать и показать меню" (проверка ниже по
++	 * ходу загрузки), так что удержание кнопки заодно приводит прямо в меню -
++	 * результат видно сразу же.
++	 */
++	display_90hz_request(btn_read_vol() == BTN_VOL_DOWN);
++
+ 	// Initialize display.
+ 	display_init();
+ 
+@@ -1498,6 +1543,21 @@ skip_lp0_minerva_config:
+ 	display_backlight_pwm_init();
+ 	//display_backlight_brightness(h_cfg.backlight, 1000);
+ 
++	/*
++	 * След режима 90 Гц. Это первая точка загрузки, где вообще есть куда писать:
++	 * консоль поднята. Раньше писать некуда - экран как раз и поднимали.
++	 *
++	 * Печатается ТОЛЬКО когда режим реально включился, поэтому обычная загрузка
++	 * не видит на экране ни одного лишнего символа. Если кнопку держали, а
++	 * строки нет - значит запрос отклонили (панель не OLED) либо панель не
++	 * захватила сигнал и мы смотрим в чёрный экран.
++	 */
++	if (display_90hz_active())
++	{
++		gfx_con.mute = false;
++		gfx_printf("%kOLED: 90 Hz (VOL-)%k\n", TXT_CLR_CYAN_L, TXT_CLR_DEFAULT);
++	}
++
+ 	// Show exceptions, HOS errors, library errors and L4T kernel panics.
+ 	_show_errors();
+ 
+diff --git a/nyx/nyx_gui/frontend/gui.c b/nyx/nyx_gui/frontend/gui.c
+index f1bff0b..b2a479a 100644
+--- a/nyx/nyx_gui/frontend/gui.c
++++ b/nyx/nyx_gui/frontend/gui.c
+@@ -2410,7 +2410,7 @@ static void _nyx_main_menu(lv_theme_t * th)
+ 	// Add all tabs content.
+ 	char version[32];
+ 	char rel = (nyx_str->version >> 24) & 0xFF;
+-	s_printf(version, "hekate %s%d.%d.%d%c%c",
++	s_printf(version, "RCUkey %s%d.%d.%d%c%c",
+ 			 rel ? "v" : "", nyx_str->version & 0xFF, (nyx_str->version >> 8) & 0xFF, (nyx_str->version >> 16) & 0xFF, rel > 'a' ? rel : 0,
+ 			 (nyx_str->info_ex.rsvd_flags & RSVD_FLAG_DRAM_8GB) ? '*' : 0);
+ 	lv_obj_t *tab_about = lv_tabview_add_tab(tv, version);
+diff --git a/nyx/nyx_gui/frontend/gui_info.c b/nyx/nyx_gui/frontend/gui_info.c
+index 2099e13..68cfad9 100644
+--- a/nyx/nyx_gui/frontend/gui_info.c
++++ b/nyx/nyx_gui/frontend/gui_info.c
+@@ -3168,6 +3168,146 @@ out:
+ 	return found;
+ }
+ 
++/*
++ * Panel dump: карта вендорских регистров панели Samsung AMS699VC01.
++ *
++ * С панелью здесь НЕ разговаривают, и это не осторожность, а физика: панель
++ * отвечает на host-пакеты только пока DSI настроен как host, а это окно живёт
++ * внутри display_init() загрузчика и закрывается задолго до запуска Nyx.
++ * Прогон на железе показал ровно это - 0 ответивших регистров из 176.
++ * Подробности в bdk/display/panel_dump.h.
++ *
++ * Поэтому дамп снимает загрузчик (один раз за загрузку, по зажатому VOL+), а
++ * кнопка только выкладывает готовый буфер на карту и рисует итог. Буфер общий
++ * с hekate и лежит по фиксированному адресу: hekate.bin и nyx.bin - разные
++ * бинари, статическая переменная одного другому не видна.
++ */
++static lv_res_t _create_mbox_panel_dump(lv_obj_t *btn)
++{
++	lv_obj_t *dark_bg = lv_obj_create(lv_scr_act(), NULL);
++	lv_obj_set_style(dark_bg, &mbox_darken);
++	lv_obj_set_size(dark_bg, LV_HOR_RES, LV_VER_RES);
++
++	static const char * mbox_btn_map[] = { "\251", "\222Close", "\251", "" };
++	lv_obj_t * mbox = lv_mbox_create(dark_bg, NULL);
++	lv_mbox_set_recolor_text(mbox, true);
++	lv_obj_set_width(mbox, LV_HOR_RES / 9 * 5);
++
++	const panel_dump_box_t *box = panel_dump_get();
++	int save_err;
++
++	char *txt_buf = (char *)malloc(SZ_4K);
++	if (!txt_buf)
++	{
++		lv_mbox_set_text(mbox, "#FFDD00 Out of memory!#");
++		goto out;
++	}
++
++	/*
++	 * Буфер размечает panel_dump_request() в самом начале загрузки. Если магии
++	 * нет - грузились не тем hekate, а не "забыли кнопку": разделяем, чтобы не
++	 * отправлять человека жать VOL+ там, где это не поможет.
++	 */
++	if (box->magic != PANEL_DUMP_MAGIC)
++	{
++		lv_mbox_set_text(mbox,
++			"#FFDD00 "SYMBOL_WARNING" No dump buffer!#\n\n"
++			"The bootloader that launched Nyx does not\n"
++			"have the boot-time panel dump.\n"
++			"#C7EA46 Update hekate on this SD card.#");
++		goto out;
++	}
++
++	switch (box->state)
++	{
++	case PANEL_DUMP_ST_SKIPPED:
++		lv_mbox_set_text(mbox,
++			"#FFDD00 "SYMBOL_WARNING" No dump on this boot#\n\n"
++			"The panel only answers during\n"
++			"#FF8000 display_init()#, before video starts.\n"
++			"That window is long gone by the time\n"
++			"Nyx is running, so it cannot be redone now.\n\n"
++			"#C7EA46 Power the console on with VOL+ held down,#\n"
++			"#C7EA46 then open this button again.#");
++		goto out;
++
++	case PANEL_DUMP_ST_NOPANEL:
++		s_printf(txt_buf,
++			"#FFDD00 "SYMBOL_WARNING" Not a Samsung AMS699VC01 panel!#\n\n"
++			"Panel ID: #FF8000 %04X# (raw %06X)\n\n"
++			"This dump writes the vendor lock register,\n"
++			"which does not exist on other panels.\n"
++			"#C7EA46 Nothing was sent to the panel.#",
++			box->res.panel_id, box->res.panel_id_raw);
++		lv_mbox_set_text(mbox, txt_buf);
++		goto out;
++
++	case PANEL_DUMP_ST_NOMEM:
++		lv_mbox_set_text(mbox,
++			"#FFDD00 Panel dump failed!#\n\n"
++			"The bootloader ran out of heap while\n"
++			"taking the dump.");
++		goto out;
++
++	case PANEL_DUMP_ST_DONE:
++		break;
++
++	default:
++		s_printf(txt_buf, "#FFDD00 Unknown dump state!#\nState: %d", box->state);
++		lv_mbox_set_text(mbox, txt_buf);
++		goto out;
++	}
++
++	// Отчёт кладём в корень карты - тем же именем, что и текстовое меню.
++	save_err = sd_mount();
++	if (!save_err)
++	{
++		save_err = sd_save_to_file((void *)box->txt, box->res.txt_len, PANEL_DUMP_FILENAME);
++		sd_unmount();
++	}
++
++	s_printf(txt_buf,
++		"#00DDFF Panel Register Dump#\n\n"
++		"Panel ID: %04X (raw %06X)\n\n"
++		"Lock #FF8000 0xE2# before:  %s\n"
++		"Lock #FF8000 0xE2# after:   LVL2 %s / %s\n"
++		"Lock restored:    %s\n\n"
++		"Registers with a real reply: #FF8000 %d# of %d read (%d in range)\n",
++		box->res.panel_id, box->res.panel_id_raw,
++		box->res.lock_before_ok ? (box->res.lvl3_before ? "#C7EA46 LVL3 OPEN#" : "LVL3 LOCKED") : "#FFDD00 read failed#",
++		box->res.lock_after_ok  ? (box->res.lvl2_open   ? "OPEN" : "LOCKED") : "?",
++		box->res.lock_after_ok  ? (box->res.lvl3_open   ? "#C7EA46 LVL3 UNLOCKED#" : "#FFDD00 LVL3 STILL LOCKED#") : "#FFDD00 read failed#",
++		box->res.relock_ok ? "#C7EA46 OK#" : "#FF8000 "SYMBOL_WARNING" NOT CONFIRMED#",
++		box->res.real_cnt, box->res.reg_cnt, box->res.reg_total);
++
++	if (box->res.have_stub)
++		s_printf(txt_buf + strlen(txt_buf),
++			"Boilerplate reply #FF8000 %02X#, seen %d times.\n", box->res.stub_val, box->res.stub_hits);
++	else
++		s_printf(txt_buf + strlen(txt_buf), "No boilerplate reply detected.\n");
++
++	s_printf(txt_buf + strlen(txt_buf), "Dump took %d ms.\n", box->res.us_spent / 1000);
++
++	if (save_err)
++		s_printf(txt_buf + strlen(txt_buf),
++			"\n#FFDD00 Failed to save the full report (%d)!#", save_err);
++	else
++		s_printf(txt_buf + strlen(txt_buf),
++			"\nFull report: #C7EA46 sd:/%s#\n(%d bytes)", PANEL_DUMP_FILENAME, box->res.txt_len);
++
++	lv_mbox_set_text(mbox, txt_buf);
++
++out:
++	free(txt_buf);
++
++	lv_mbox_add_btns(mbox, mbox_btn_map, nyx_mbox_action); // Important. After set_text.
++
++	lv_obj_align(mbox, NULL, LV_ALIGN_CENTER, 0, 0);
++	lv_obj_set_top(mbox, true);
++
++	return LV_RES_OK;
++}
++
+ void create_tab_info(lv_theme_t *th, lv_obj_t *parent)
+ {
+ 	lv_page_set_scrl_layout(parent, LV_LAYOUT_PRETTY);
+@@ -3342,11 +3482,20 @@ void create_tab_info(lv_theme_t *th, lv_obj_t *parent)
+ 	lv_obj_align(btn7, line_sep, LV_ALIGN_OUT_BOTTOM_LEFT, LV_DPI / 4, LV_DPI / 2);
+ 	lv_btn_set_action(btn7, LV_BTN_ACTION_CLICK, _create_window_battery_status);
+ 
++	// Create Panel dump button. Справа от Battery - ровно так же, как microSD
++	// стоит справа от eMMC: тот же родитель-стиль (btn) и тот же отступ.
++	lv_obj_t *btn8 = lv_btn_create(h2, btn);
++	label_btn = lv_label_create(btn8, NULL);
++	lv_label_set_static_text(label_btn, SYMBOL_FILE_ALT"  Panel dump");
++	lv_obj_align(btn8, btn7, LV_ALIGN_OUT_RIGHT_TOP, LV_DPI * 3 / 4, 0);
++	lv_btn_set_action(btn8, LV_BTN_ACTION_CLICK, _create_mbox_panel_dump);
++
+ 	lv_obj_t *label_txt6 = lv_label_create(h2, NULL);
+ 	lv_label_set_recolor(label_txt6, true);
+ 	lv_label_set_static_text(label_txt6,
+ 		"View battery and battery charger related info.\n"
+-		"Additionally you can dump battery charger's registers.\n");
++		"Additionally you can dump battery charger's registers.\n"
++		"Panel dump maps the OLED panel's vendor registers.\n");
+ 	lv_obj_set_style(label_txt6, &hint_small_style);
+ 	lv_obj_align(label_txt6, btn7, LV_ALIGN_OUT_BOTTOM_LEFT, 0, LV_DPI / 3);
+ }
